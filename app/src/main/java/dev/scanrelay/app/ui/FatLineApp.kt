@@ -740,6 +740,9 @@ private fun ScannerStatusCard(
                 onValueChangeFinished = { viewModel.setOutputVolume(pendingVolume) },
                 modifier = Modifier.fillMaxWidth()
             )
+            TextButton(onClick = viewModel::resetAudioEngine) {
+                Text("Reset audio engine")
+            }
         }
     }
 

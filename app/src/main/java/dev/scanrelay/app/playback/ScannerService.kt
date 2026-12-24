@@ -28,6 +28,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.session.LibraryResult
@@ -126,6 +129,14 @@ class ScannerService : MediaLibraryService() {
     private val callByMediaId = mutableMapOf<String, RadioCall>()
     private val playedLiveCallTracker = PlayedLiveCallTracker()
     private val playbackStallPolicy = PlaybackStallPolicy()
+    private val recoveryPolicy = AudioEngineRecoveryPolicy()
+    private var resettingAudioEngine = false
+    private val resetAfterError = Runnable {
+        if (!releasingPlayer && _audioEnabled.value && player.playWhenReady &&
+            player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+            resetAudioEngine("repeated_error")
+        }
+    }
     private val playbackWatchdogHandler = Handler(Looper.getMainLooper())
     private val playbackWatchdog = object : Runnable {
         override fun run() {
@@ -453,150 +464,7 @@ class ScannerService : MediaLibraryService() {
         weatherMonitor = NwsSevereWeatherMonitor(this).also { it.start() }
         startNetworkTracking()
         createChannel()
-        player = ExoPlayer.Builder(this)
-            .setWakeMode(C.WAKE_MODE_LOCAL)
-            .build().apply {
-            volume = PlaybackVolumePolicy.gain(_outputVolumePercent.value)
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
-                    .build(),
-                // Do not request audio focus: mix scanner traffic with music, navigation,
-                // podcasts, and other apps without pausing or ducking their volume.
-                false
-            )
-            addAnalyticsListener(object : AnalyticsListener {
-                override fun onAudioTrackInitialized(
-                    eventTime: AnalyticsListener.EventTime,
-                    audioTrackConfig: AudioSink.AudioTrackConfig
-                ) {
-                    audioTrackInitialized = true
-                    audioSinkAdvancing = false
-                    PlaybackDeliveryTrace.record("audio_track_initialized", audioOutputSnapshot())
-                }
-
-                override fun onAudioPositionAdvancing(
-                    eventTime: AnalyticsListener.EventTime,
-                    playoutStartSystemTimeMs: Long
-                ) {
-                    audioSinkAdvancing = true
-                    PlaybackDeliveryTrace.record("audio_sink_advancing", audioOutputSnapshot())
-                }
-
-                override fun onAudioTrackReleased(
-                    eventTime: AnalyticsListener.EventTime,
-                    audioTrackConfig: AudioSink.AudioTrackConfig
-                ) {
-                    audioTrackInitialized = false
-                    audioSinkAdvancing = false
-                    PlaybackDeliveryTrace.record("audio_track_released", audioOutputSnapshot())
-                }
-
-                override fun onAudioSinkError(
-                    eventTime: AnalyticsListener.EventTime,
-                    audioSinkError: Exception
-                ) {
-                    val family = AudioOutputRoutePolicy.errorFamily(audioSinkError.javaClass.simpleName)
-                    PlaybackDeliveryTrace.record("audio_sink_error", "family=$family " + audioOutputSnapshot())
-                }
-
-                override fun onAudioUnderrun(
-                    eventTime: AnalyticsListener.EventTime,
-                    bufferSize: Int,
-                    bufferSizeMs: Long,
-                    elapsedSinceLastFeedMs: Long
-                ) {
-                    PlaybackDeliveryTrace.record("audio_sink_underrun", audioOutputSnapshot())
-                }
-            })
-            addListener(object : Player.Listener {
-                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                    PlaybackDeliveryTrace.record(
-                        "player_ready_changed",
-                        "when_ready=$playWhenReady reason=$reason audio_enabled=${_audioEnabled.value}"
-                    )
-                    persistPlaybackQueue()
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_BUFFERING && player.mediaItemCount > 0) {
-                        recordPlaybackEvent("player_buffering")
-                    }
-                    // The last call has no next-item transition; terminal END
-                    // is its natural playback-completion signal.
-                    if (playbackState == Player.STATE_ENDED) {
-                        observeLivePlaybackProgress(
-                            player.currentMediaItem?.mediaId, player.currentPosition
-                        )
-                        playedLiveCallTracker.ended()?.let {
-                            LiveCallLifecycleMetrics.completed()
-                            ScannerRepository.recordCompletedLiveCall(it)
-                        }
-                        playbackProgressHandler.removeCallbacks(playbackProgressCheck)
-                    }
-                    persistPlaybackQueue()
-                }
-
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    recordPlaybackEvent(if (isPlaying) "player_playing" else "player_not_playing")
-                    if (isPlaying) {
-                        val id = player.currentMediaItem?.mediaId
-                        playedLiveCallTracker.started(
-                            id, id?.let(callByMediaId::get), player.currentPosition
-                        )
-                    }
-                    checkPlaybackProgress()
-                    syncCurrentlyPlayingCall()
-                    updatePlaybackNotification()
-                }
-
-                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                    val nextId = mediaItem?.mediaId
-                    val completed = playedLiveCallTracker.transitioned(
-                        automatic = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO,
-                        nextMediaId = nextId,
-                        nextCall = nextId?.let(callByMediaId::get),
-                        nextPlaying = player.isPlaying,
-                        nextPositionMs = player.currentPosition
-                    )
-                    completed?.let {
-                        LiveCallLifecycleMetrics.completed()
-                        ScannerRepository.recordCompletedLiveCall(it)
-                    }
-                    checkPlaybackProgress()
-                    syncCurrentlyPlayingCall()
-                    updatePlaybackNotification()
-                }
-
-                override fun onPositionDiscontinuity(
-                    oldPosition: Player.PositionInfo,
-                    newPosition: Player.PositionInfo,
-                    reason: Int
-                ) {
-                    // On a gapless automatic transition, the old item may have
-                    // ended between progress checks. Use its final Media3 position.
-                    if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
-                        observeLivePlaybackProgress(
-                            oldPosition.mediaItem?.mediaId, oldPosition.positionMs
-                        )
-                    }
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    recordPlaybackEvent("player_error")
-                    PlaybackDeliveryTrace.record("player_error_code", "code=${error.errorCode}")
-                    if (PlaybackQueuePolicy.mediaKind(player.currentMediaItem?.mediaId.orEmpty()) == "live") {
-                        LiveCallLifecycleMetrics.playerError()
-                    }
-                }
-
-                override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-                    syncCurrentlyPlayingCall()
-                    updatePlaybackNotification()
-                }
-            })
-        }
+        player = createAudioPlayer()
         // Android 13+ media controls open the activity from the MediaSession,
         // not the NotificationCompat content intent alone.
         session = MediaLibrarySession.Builder(this, player, LibraryCallback())
@@ -631,6 +499,245 @@ class ScannerService : MediaLibraryService() {
                 ) updatePlaybackNotification()
             }
         }
+    }
+
+    private fun createAudioPlayer(): ExoPlayer {
+        val renderers = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context, enableFloatOutput: Boolean, enableAudioOutputPlaybackParams: Boolean
+            ): AudioSink {
+                // Keep the default PCM path; the tee records only scalar levels, never samples.
+                val level = PcmLevelSummary { count, peak, rms ->
+                    PlaybackDeliveryTrace.record("decoded_pcm_level", "samples=$count peak=$peak rms=$rms")
+                }
+                val tee = TeeAudioProcessor(object : TeeAudioProcessor.AudioBufferSink {
+                    private var pcm16 = false
+                    override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
+                        level.flush()
+                        pcm16 = encoding == C.ENCODING_PCM_16BIT
+                    }
+                    override fun handleBuffer(buffer: java.nio.ByteBuffer) {
+                        if (pcm16) level.accept(buffer)
+                    }
+                })
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
+                    .setAudioProcessors(arrayOf(tee))
+                    .build()
+            }
+        }
+        val instance = ExoPlayer.Builder(this, renderers)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
+            .build()
+        return instance.apply {
+            volume = PlaybackVolumePolicy.gain(_outputVolumePercent.value)
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+                    .build(),
+                // Do not request audio focus: mix scanner traffic with music, navigation,
+                // podcasts, and other apps without pausing or ducking their volume.
+                false
+            )
+            addAnalyticsListener(object : AnalyticsListener {
+                override fun onAudioTrackInitialized(
+                    eventTime: AnalyticsListener.EventTime,
+                    audioTrackConfig: AudioSink.AudioTrackConfig
+                ) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    audioTrackInitialized = true
+                    audioSinkAdvancing = false
+                    PlaybackDeliveryTrace.record("audio_track_initialized", audioOutputSnapshot())
+                }
+
+                override fun onAudioPositionAdvancing(
+                    eventTime: AnalyticsListener.EventTime,
+                    playoutStartSystemTimeMs: Long
+                ) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    audioSinkAdvancing = true
+                    recoveryPolicy.recordProgress()
+                    PlaybackDeliveryTrace.record("audio_sink_advancing", audioOutputSnapshot())
+                }
+
+                override fun onAudioTrackReleased(
+                    eventTime: AnalyticsListener.EventTime,
+                    audioTrackConfig: AudioSink.AudioTrackConfig
+                ) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    audioTrackInitialized = false
+                    audioSinkAdvancing = false
+                    PlaybackDeliveryTrace.record("audio_track_released", audioOutputSnapshot())
+                }
+
+                override fun onAudioSinkError(
+                    eventTime: AnalyticsListener.EventTime,
+                    audioSinkError: Exception
+                ) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    val family = AudioOutputRoutePolicy.errorFamily(audioSinkError.javaClass.simpleName)
+                    PlaybackDeliveryTrace.record("audio_sink_error", "family=$family " + audioOutputSnapshot())
+                }
+
+                override fun onAudioUnderrun(
+                    eventTime: AnalyticsListener.EventTime,
+                    bufferSize: Int,
+                    bufferSizeMs: Long,
+                    elapsedSinceLastFeedMs: Long
+                ) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    PlaybackDeliveryTrace.record("audio_sink_underrun", audioOutputSnapshot())
+                }
+            })
+            addListener(object : Player.Listener {
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    PlaybackDeliveryTrace.record(
+                        "player_ready_changed",
+                        "when_ready=$playWhenReady reason=$reason audio_enabled=${_audioEnabled.value}"
+                    )
+                    persistPlaybackQueue()
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    if (playbackState == Player.STATE_BUFFERING && player.mediaItemCount > 0) {
+                        recordPlaybackEvent("player_buffering")
+                    }
+                    // The last call has no next-item transition; terminal END
+                    // is its natural playback-completion signal.
+                    if (playbackState == Player.STATE_ENDED) {
+                        observeLivePlaybackProgress(
+                            player.currentMediaItem?.mediaId, player.currentPosition
+                        )
+                        playedLiveCallTracker.ended()?.let {
+                            LiveCallLifecycleMetrics.completed()
+                            ScannerRepository.recordCompletedLiveCall(it)
+                        }
+                        playbackProgressHandler.removeCallbacks(playbackProgressCheck)
+                    }
+                    persistPlaybackQueue()
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    recordPlaybackEvent(if (isPlaying) "player_playing" else "player_not_playing")
+                    if (isPlaying) {
+                        val id = player.currentMediaItem?.mediaId
+                        playedLiveCallTracker.started(
+                            id, id?.let(callByMediaId::get), player.currentPosition
+                        )
+                    }
+                    checkPlaybackProgress()
+                    syncCurrentlyPlayingCall()
+                    updatePlaybackNotification()
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    val nextId = mediaItem?.mediaId
+                    val completed = playedLiveCallTracker.transitioned(
+                        automatic = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO,
+                        nextMediaId = nextId,
+                        nextCall = nextId?.let(callByMediaId::get),
+                        nextPlaying = player.isPlaying,
+                        nextPositionMs = player.currentPosition
+                    )
+                    completed?.let {
+                        LiveCallLifecycleMetrics.completed()
+                        ScannerRepository.recordCompletedLiveCall(it)
+                    }
+                    checkPlaybackProgress()
+                    syncCurrentlyPlayingCall()
+                    updatePlaybackNotification()
+                }
+
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int
+                ) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    // On a gapless automatic transition, the old item may have
+                    // ended between progress checks. Use its final Media3 position.
+                    if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
+                        observeLivePlaybackProgress(
+                            oldPosition.mediaItem?.mediaId, oldPosition.positionMs
+                        )
+                    }
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    recordPlaybackEvent("player_error")
+                    PlaybackDeliveryTrace.record("player_error_code", "code=${error.errorCode}")
+                    if (recoveryPolicy.recordError(SystemClock.elapsedRealtime(),
+                            _audioEnabled.value && player.playWhenReady)) {
+                        // Post, never swap a session player inside a listener callback.
+                        playbackWatchdogHandler.removeCallbacks(resetAfterError)
+                        playbackWatchdogHandler.postDelayed(resetAfterError, 250L)
+                    }
+                    if (PlaybackQueuePolicy.mediaKind(player.currentMediaItem?.mediaId.orEmpty()) == "live") {
+                        LiveCallLifecycleMetrics.playerError()
+                    }
+                }
+
+                override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                    if (!::player.isInitialized || player !== instance || resettingAudioEngine || releasingPlayer) return
+                    syncCurrentlyPlayingCall()
+                    updatePlaybackNotification()
+                }
+            })
+        }
+    }
+
+    /** Recreate Media3 and its AudioTrack without disconnecting scanners or dropping queued calls. */
+    private fun resetAudioEngine(reason: String) {
+        if (releasingPlayer || resettingAudioEngine) return
+        val old = player
+        val ended = old.playbackState == Player.STATE_ENDED
+        val items = if (ended) emptyList() else (0 until old.mediaItemCount).map(old::getMediaItemAt)
+        val index = old.currentMediaItemIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+        val position = old.currentPosition.coerceAtLeast(0L)
+        val shouldPlay = _audioEnabled.value && old.playWhenReady
+        resettingAudioEngine = true
+        playbackWatchdogHandler.removeCallbacks(resetAfterError)
+        playbackProgressHandler.removeCallbacks(playbackProgressCheck)
+        val replacement = try {
+            createAudioPlayer()
+        } catch (error: Exception) {
+            resettingAudioEngine = false
+            recordPlaybackEvent("audio_engine_reset_failed")
+            return
+        }
+        // Session and app state use the same player on the main looper. Old callbacks
+        // are ignored by identity; keep the existing queue mapping and live tracker.
+        try {
+            session.setPlayer(replacement)
+        } catch (error: Exception) {
+            replacement.release()
+            resettingAudioEngine = false
+            recordPlaybackEvent("audio_engine_reset_failed")
+            return
+        }
+        player = replacement
+        old.release()
+        audioTrackInitialized = false
+        audioSinkAdvancing = false
+        recoveryPolicy.recordReset(SystemClock.elapsedRealtime())
+        resettingAudioEngine = false
+        if (items.isNotEmpty()) {
+            player.setMediaItems(items, index, position)
+            if (shouldPlay) {
+                player.prepare()
+                player.play()
+            }
+        }
+        syncCurrentlyPlayingCall()
+        updatePlaybackNotification()
+        PlaybackDeliveryTrace.record("audio_engine_reset", "reason=$reason queued=${items.size} resume=$shouldPlay")
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession = session
@@ -694,6 +801,7 @@ class ScannerService : MediaLibraryService() {
                     PlaybackDeliveryTrace.record("audio_stop_rejected", "source=$origin")
                 }
             }
+            ACTION_RESET_AUDIO_ENGINE -> resetAudioEngine("manual")
             ACTION_SKIP -> {
                 skipInternal()
                 stopIfIdle()
@@ -775,6 +883,7 @@ class ScannerService : MediaLibraryService() {
             audioPlaybackCallbackRegistered = false
         }
         playbackWatchdogHandler.removeCallbacks(playbackWatchdog)
+        playbackWatchdogHandler.removeCallbacks(resetAfterError)
         automaticPerformanceJob?.cancel()
         automaticPerformanceJob = null
         stopPerformanceProbe()
@@ -1657,6 +1766,7 @@ class ScannerService : MediaLibraryService() {
         const val EXTRA_VOLUME_PERCENT = "volume_percent"
         const val ACTION_FILTER_PROFILE_MEDIA = "dev.scanrelay.FILTER_PROFILE_MEDIA"
         const val ACTION_SET_AUDIO_ENABLED = "dev.scanrelay.SET_AUDIO_ENABLED"
+        const val ACTION_RESET_AUDIO_ENGINE = "dev.scanrelay.RESET_AUDIO_ENGINE"
         const val ACTION_SKIP = "dev.scanrelay.SKIP"
         const val ACTION_CLEAR_QUEUE = "dev.scanrelay.CLEAR_QUEUE"
         const val ACTION_STOP_AUDIO = "dev.scanrelay.STOP_AUDIO"
@@ -1793,6 +1903,13 @@ class ScannerService : MediaLibraryService() {
                 .setAction(ACTION_STOP_PERFORMANCE_CAPTURE)
             runCatching { context.startService(intent) }
                 .onFailure { ContextCompat.startForegroundService(context, intent) }
+        }
+
+        fun resetAudioEngine(context: Context) {
+            val intent = Intent(context, ScannerService::class.java).setAction(ACTION_RESET_AUDIO_ENGINE)
+            runCatching { context.startService(intent) }.onFailure {
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun skip(context: Context) {

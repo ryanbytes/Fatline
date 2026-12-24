@@ -751,6 +751,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     fun clearPlaybackQueue() = ScannerService.clearQueue(getApplication())
     fun setAudioEnabled(enabled: Boolean) = ScannerService.setAudioEnabled(getApplication(), enabled)
     fun confirmStopAudio() = ScannerService.confirmStopAudio(getApplication())
+    fun resetAudioEngine() = ScannerService.resetAudioEngine(getApplication())
+
     fun setOutputVolume(percent: Int) = ScannerService.setOutputVolume(getApplication(), percent)
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
