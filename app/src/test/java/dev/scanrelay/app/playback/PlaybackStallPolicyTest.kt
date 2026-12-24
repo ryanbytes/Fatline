@@ -44,4 +44,36 @@ class PlaybackStallPolicyTest {
         assertFalse(gate.shouldRecover(7_000, "call", true, false, true, false))
         assertTrue(gate.shouldRecover(12_000, "call", true, false, true, false))
     }
+    @Test fun idleWithQueuedPlaybackIntentIsRecoverable() {
+        val gate = PlaybackStallPolicy()
+        fun check(time: Long, ready: Boolean = true, id: String? = "queued") =
+            gate.shouldRecover(time, id, ready, false, false, false, isIdle = true, positionMs = 0)
+        assertFalse(check(0))
+        assertFalse(check(14_999))
+        assertTrue(check(15_000))
+        assertFalse(check(30_000))
+        assertFalse(check(150_000, ready = false))
+        assertFalse(check(160_000, id = null))
+    }
+
+    @Test fun readyPlayerWithFrozenPositionRecoversButMovingPlaybackDoesNot() {
+        val gate = PlaybackStallPolicy()
+        fun check(time: Long, position: Long, playing: Boolean = true, suppressed: Boolean = false) =
+            gate.shouldRecover(time, "call", true, playing, false, suppressed, isReady = true, positionMs = position)
+        assertFalse(check(0, 0))
+        assertFalse(check(5_000, 4_900))
+        assertFalse(check(20_000, 19_900))
+        assertFalse(check(34_999, 19_900))
+        assertTrue(check(35_000, 19_900))
+        assertFalse(check(40_000, 20_000))
+        assertFalse(check(55_000, 20_000, suppressed = true))
+    }
+
+    @Test fun completedOrSuppressedPlaybackNeverRestarts() {
+        val gate = PlaybackStallPolicy()
+        assertFalse(gate.shouldRecover(0, "finished", true, false, false, false, positionMs = 10_000))
+        assertFalse(gate.shouldRecover(60_000, "finished", true, false, false, false, positionMs = 10_000))
+        assertFalse(gate.shouldRecover(65_000, "call", true, false, false, true, isReady = true, positionMs = 100))
+        assertFalse(gate.shouldRecover(90_000, "call", true, false, false, true, isReady = true, positionMs = 100))
+    }
 }

@@ -133,15 +133,18 @@ class ScannerService : MediaLibraryService() {
             val stuck = playbackStallPolicy.shouldRecover(
                 nowMs = SystemClock.elapsedRealtime(),
                 mediaId = player.currentMediaItem?.mediaId,
-                playWhenReady = player.playWhenReady,
+                playWhenReady = _audioEnabled.value && player.playWhenReady,
                 isPlaying = player.isPlaying,
                 isBuffering = player.playbackState == Player.STATE_BUFFERING,
                 playbackSuppressed = player.playbackSuppressionReason !=
-                    Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                    Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+                isIdle = player.playbackState == Player.STATE_IDLE,
+                isReady = player.playbackState == Player.STATE_READY,
+                positionMs = player.currentPosition
             )
             if (stuck && player.currentMediaItemIndex in 0 until player.mediaItemCount) {
                 // Retain the entire queue, including current position. A local file
-                // stuck buffering is retried once per item per cooldown window.
+                // stalled queue is retried once per item per cooldown window.
                 recordPlaybackEvent("stall_recovery")
                 val index = player.currentMediaItemIndex
                 val position = player.currentPosition.coerceAtLeast(0L)
@@ -582,6 +585,7 @@ class ScannerService : MediaLibraryService() {
 
                 override fun onPlayerError(error: PlaybackException) {
                     recordPlaybackEvent("player_error")
+                    PlaybackDeliveryTrace.record("player_error_code", "code=${error.errorCode}")
                     if (PlaybackQueuePolicy.mediaKind(player.currentMediaItem?.mediaId.orEmpty()) == "live") {
                         LiveCallLifecycleMetrics.playerError()
                     }
@@ -1193,8 +1197,7 @@ class ScannerService : MediaLibraryService() {
         if (liveFeed) LiveCallLifecycleMetrics.enqueued()
         if (liveFeed && callId > 0L) rememberLiveCall(CallKey(profileId, callId))
         syncCurrentlyPlayingCall()
-        if (player.playbackState == Player.STATE_IDLE) player.prepare()
-        if (!player.playWhenReady) player.play()
+        resumeQueuedPlayback()
     }
 
     private fun filterProfileMedia(profileId: String) {
@@ -1221,12 +1224,20 @@ class ScannerService : MediaLibraryService() {
         getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_AUDIO_ENABLED, enabled).apply()
         if (enabled) {
-            if (player.mediaItemCount > 0) player.play()
+            resumeQueuedPlayback()
         } else {
             player.pause()
         }
         syncCurrentlyPlayingCall()
         updatePlaybackNotification()
+    }
+
+    /** Play on an idle Media3 timeline requires prepare(), not just play(). */
+    private fun resumeQueuedPlayback() {
+        if (!_audioEnabled.value || player.mediaItemCount == 0 ||
+            player.playbackState == Player.STATE_ENDED) return
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        if (!player.playWhenReady) player.play()
     }
 
     private fun setOutputVolumeInternal(percent: Int) {
@@ -1282,7 +1293,7 @@ class ScannerService : MediaLibraryService() {
         playedLiveCallTracker.cancelIf(player.getMediaItemAt(index).mediaId)
         noteLiveItemRemoved(index)
         player.removeMediaItem(index)
-        if (player.mediaItemCount > 0 && !player.playWhenReady) player.play()
+        resumeQueuedPlayback()
     }
 
     private fun clearQueueInternal() {
